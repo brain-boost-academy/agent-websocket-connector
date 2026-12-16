@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0
+
+- Lost sessions: `session.lost` (durable, key `req:<request_id>`), `session.lost.respond {request_id, action: send|cancel}`, `session.lost.resolved`, and `sync.pending` kind `session_lost`. When a bound session cannot be loaded because its history was deleted, the connector starts a new session, rebinds the conversations and asks whether to send the held prompt there. A gateway without 1.4.0 rejects `session.lost` with `invalid_message`; the connector then ends the turn with `turn.error`. See "Lost sessions" in PROTOCOL.md.
+
 ## 1.3.0
 
 - `welcome.gateway.agent_instructions?: string` (≤ 8192 chars): static channel instructions the connector passes to the agent as ACP `systemPrompt` (append). Optional, backward compatible: older connectors ignore it. See "Channel instructions" in PROTOCOL.md.

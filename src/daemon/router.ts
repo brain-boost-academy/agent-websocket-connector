@@ -81,9 +81,9 @@ export class Router implements SessionEvents {
       .filter((p) => mine(p.targets).length > 0)
       .map((p) => {
         const base = { request_id: p.request_id, conversation_ids: mine(p.targets), session: p.session };
-        return p.kind === "permission"
-          ? { kind: "permission" as const, ...base, params: p.params as PayloadOf<"permission.request">["params"] }
-          : { kind: "elicitation" as const, ...base, params: p.params as unknown as PayloadOf<"elicitation.request">["params"] };
+        if (p.kind === "permission") return { kind: "permission" as const, ...base, params: p.params as PayloadOf<"permission.request">["params"] };
+        if (p.kind === "elicitation") return { kind: "elicitation" as const, ...base, params: p.params as unknown as PayloadOf<"elicitation.request">["params"] };
+        return { kind: "session_lost" as const, ...sessionLostPayload(p, base.conversation_ids) };
       });
     return { conversations, running_turns, pending };
   }
@@ -124,7 +124,8 @@ export class Router implements SessionEvents {
         const uploads: Upload[] = (p.attachments ?? []).map((id) => link.takeUpload(id)!);
         const bound = this.binding(t);
         const before = bound.session;
-        let ref = p.session ?? before;
+        // a reply to a message of a lost session goes to the session that replaced it
+        let ref = p.session ? this.sessions.current(p.session) : before;
         if (p.session) this.#requireAgent(p.session.agent_id);
         const instructions = link.welcome?.gateway.agent_instructions;
         if (!ref) ref = await this.sessions.newSession(bound.agent_id, this.#cfg.cwd, instructions);
@@ -190,6 +191,11 @@ export class Router implements SessionEvents {
           this.#log.info("permission answer for an unknown or resolved request", { request_id: env.payload.request_id });
         }
         return;
+      case "session.lost.respond":
+        if (!this.sessions.respondSessionLost(env.payload.request_id, env.payload.action)) {
+          this.#log.info("session.lost answer for an unknown or resolved request", { request_id: env.payload.request_id });
+        }
+        return;
       case "elicitation.respond":
         if (!this.sessions.respondElicitation(env.payload.request_id, env.payload.action, env.payload.content)) {
           this.#log.info("elicitation answer for an unknown or resolved request", { request_id: env.payload.request_id });
@@ -249,7 +255,8 @@ export class Router implements SessionEvents {
     this.#fanout(p.targets, (l, ids) => {
       const base = { request_id: p.request_id, conversation_ids: ids, session: p.session };
       if (p.kind === "permission") l.sendDurable("permission.request", { ...base, params: p.params as PayloadOf<"permission.request">["params"] });
-      else l.sendDurable("elicitation.request", { ...base, params: p.params as unknown as PayloadOf<"elicitation.request">["params"] });
+      else if (p.kind === "elicitation") l.sendDurable("elicitation.request", { ...base, params: p.params as unknown as PayloadOf<"elicitation.request">["params"] });
+      else l.sendDurable("session.lost", sessionLostPayload(p, ids));
     });
   }
 
@@ -270,12 +277,19 @@ export class Router implements SessionEvents {
   }
 
   interactionResolved(p: PendingInteraction, by: ResolvedBy, outcome?: acp.RequestPermissionOutcome): void {
+    const rejected = this.#rejected.get(p.request_id);
     this.#rejected.delete(p.request_id);
     const k = durableKey("permission.request", { request_id: p.request_id } as PayloadOf<"permission.request">);
     // First answer wins; every gateway that saw the request learns the outcome.
     this.#fanout(p.targets, (l) => {
       l.dropDurable(k);
-      if (p.kind === "permission") {
+      if (p.kind === "session_lost") {
+        // a gateway that rejected session.lost (older than protocol 1.4.0) does not know its resolution either
+        if (rejected?.has(l.name)) return;
+        const r: PayloadOf<"session.lost.resolved"> = { request_id: p.request_id, by: by === "timeout" ? "cancelled" : by };
+        if (by === "user" && p.action) r.action = p.action;
+        l.send("session.lost.resolved", r);
+      } else if (p.kind === "permission") {
         const r: PayloadOf<"permission.resolved"> = { request_id: p.request_id, by };
         if (outcome) r.outcome = outcome as PayloadOf<"permission.resolved">["outcome"];
         l.send("permission.resolved", r);
@@ -292,9 +306,20 @@ export class Router implements SessionEvents {
     }
   }
 
+  sessionReplaced(lost: SessionRef, ref: SessionRef): void {
+    for (const b of this.#store.bindingsForSession(lost.agent_id, lost.session_id)) {
+      this.#store.setBinding({ ...b, agent_id: ref.agent_id, session: ref });
+      this.sendState(b);
+    }
+  }
+
   stateChanged(ref: SessionRef): void {
     for (const t of this.boundTargets(ref)) this.sendState(t);
   }
+}
+
+function sessionLostPayload(p: Extract<PendingInteraction, { kind: "session_lost" }>, conversation_ids: string[]): PayloadOf<"session.lost"> {
+  return { request_id: p.request_id, conversation_ids, lost: p.lost, ...(p.title ? { title: p.title } : {}), session: p.session, turn_id: p.turn.turn_id, prompt_preview: p.preview, attachments: p.attachments };
 }
 
 const SERIAL_TYPES = new Set(["conversation.prompt", "session.new", "session.attach", "session.set_mode", "agent.select"]);

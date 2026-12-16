@@ -40,7 +40,7 @@ function setup(o: { caps?: Partial<Caps>; mode?: "after_turn" | "lru"; kind?: st
   const lost: string[] = [];
   const events: SessionEvents = {
     boundTargets: () => [], turnStarted() {}, update() {}, turnEnded: () => ended?.(), turnError: (_t, m) => assert.fail(m),
-    interactionRequested() {}, interactionResolved() {}, stateChanged() {}, sessionLost: (r) => void lost.push(r.session_id),
+    interactionRequested() {}, interactionResolved() {}, stateChanged() {}, sessionLost: (r) => void lost.push(r.session_id), sessionReplaced() {},
   };
   const cfg = { session_lifecycle: { mode: o.mode ?? "lru", max_open_sessions: 3, idle_close_minutes: 30, busy_hold_minutes: 10 }, permission_timeout_s: 1800 } as Config;
   sm = new SessionManager(cfg, pool as never, events, createLogger("test"), () => 0);

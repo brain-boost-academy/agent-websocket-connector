@@ -88,6 +88,23 @@ export const ElicitationRequestPayload = z.object({
   params: AcpElicitation,
 });
 
+/** The bound session can no longer be loaded (its history was deleted); a new one was started (protocol 1.4.0). */
+export const SessionLostPayload = z.object({
+  request_id: Id,
+  conversation_ids: z.array(ConversationId),
+  /** The session that is gone, and its title when the connector knows it. */
+  lost: SessionRef,
+  title: z.string().nullable().optional(),
+  /** The new session the conversations are bound to now; the held prompt goes there on `send`. */
+  session: SessionRef,
+  /** The turn that could not start; it gets no turn.ended/turn.error. */
+  turn_id: Id,
+  /** Start of the held prompt text (≤ 1000 chars). */
+  prompt_preview: z.string().max(1000),
+  /** Files attached to the held prompt. */
+  attachments: NonNegInt,
+});
+
 export const ConversationState = z.object({
   conversation_id: ConversationId,
   session: SessionRef.nullable(),
@@ -147,6 +164,7 @@ export const Payloads = {
       z.discriminatedUnion("kind", [
         PermissionRequestPayload.extend({ kind: z.literal("permission") }),
         ElicitationRequestPayload.extend({ kind: z.literal("elicitation") }),
+        SessionLostPayload.extend({ kind: z.literal("session_lost") }),
       ]),
     ),
   }),
@@ -177,6 +195,7 @@ export const Payloads = {
     action: z.enum(["accept", "decline", "cancel"]),
     content: z.record(z.string(), z.unknown()).optional(),
   }),
+  "session.lost.respond": z.object({ request_id: Id, action: z.enum(["send", "cancel"]) }),
   "pairing.changed": PairingInfo.extend({
     reason: z.enum(["paired", "unpaired", "replaced", "admin_unpair"]),
   }),
@@ -226,6 +245,12 @@ export const Payloads = {
   }),
   "elicitation.request": ElicitationRequestPayload,
   "elicitation.resolved": z.object({ request_id: Id, by: z.enum(["user", "cancelled"]) }),
+  "session.lost": SessionLostPayload,
+  "session.lost.resolved": z.object({
+    request_id: Id,
+    by: z.enum(["user", "cancelled"]),
+    action: z.enum(["send", "cancel"]).optional(),
+  }),
   notify: z
     .object({
       notify_id: Id,
@@ -306,6 +331,7 @@ export const GATEWAY_TO_CONNECTOR = [
   "agent.select",
   "permission.respond",
   "elicitation.respond",
+  "session.lost.respond",
   "pairing.changed",
   "delivered",
   "pairing.code",
@@ -325,6 +351,8 @@ export const CONNECTOR_TO_GATEWAY = [
   "permission.resolved",
   "elicitation.request",
   "elicitation.resolved",
+  "session.lost",
+  "session.lost.resolved",
   "notify",
   "pairing.request",
   "pairing.status",
@@ -344,7 +372,7 @@ export const BOTH_DIRECTIONS = ["error", "blob.begin", "blob.chunk", "blob.end",
  * Durable messages carry a stable dedupe key. The gateway records the key in
  * `delivered` after showing the message and acks with `delivered {id: key}` (R2, R9).
  */
-export const DURABLE_TYPES = ["notify", "turn.ended", "turn.error", "permission.request", "elicitation.request"] as const;
+export const DURABLE_TYPES = ["notify", "turn.ended", "turn.error", "permission.request", "elicitation.request", "session.lost"] as const;
 export type DurableType = (typeof DURABLE_TYPES)[number];
 
 export function durableKey(type: DurableType, payload: PayloadOf<DurableType>): string {
@@ -357,6 +385,7 @@ export function durableKey(type: DurableType, payload: PayloadOf<DurableType>): 
       return `turn:${(payload as PayloadOf<"turn.ended">).turn_id}`;
     case "permission.request":
     case "elicitation.request":
+    case "session.lost":
       return `req:${(payload as PayloadOf<"permission.request">).request_id}`;
   }
 }

@@ -51,14 +51,14 @@ Source of truth: `src/messages.ts` (zod). `protocol.schema.json` is generated fr
 
 No log replay. Streaming `session.update` frames are never resent.
 
-- **Snapshot.** `sync` carries every running turn (`turn_id`, accumulated `text_so_far`, `current_tool`, `steps`) and every pending permission / elicitation. The gateway reconciles: a turn it already renders keeps editing its existing messages with `text_so_far`; an unknown turn (after a gateway restart) is drawn as a new message. Pending requests it has already shown are not shown again (dedupe below); their old buttons keep working.
-- **Durable messages** `notify`, `turn.ended`, `turn.error`, `permission.request`, `elicitation.request` have a stable dedupe key (`durableKey()`): `notify:<notify_id>`, `turn:<turn_id>` (a turn ends once, by `turn.ended` or `turn.error`), `req:<request_id>`. Gateway: if the key is in `delivered` → skip and ack; else show it to the user, and **only after the channel accepted it** insert the key and answer `delivered {id: key}`. A crash exactly between showing and recording may produce one duplicate (accepted).
+- **Snapshot.** `sync` carries every running turn (`turn_id`, accumulated `text_so_far`, `current_tool`, `steps`) and every pending permission / elicitation / lost session. The gateway reconciles: a turn it already renders keeps editing its existing messages with `text_so_far`; an unknown turn (after a gateway restart) is drawn as a new message. Pending requests it has already shown are not shown again (dedupe below); their old buttons keep working.
+- **Durable messages** `notify`, `turn.ended`, `turn.error`, `permission.request`, `elicitation.request`, `session.lost` have a stable dedupe key (`durableKey()`): `notify:<notify_id>`, `turn:<turn_id>` (a turn ends once, by `turn.ended` or `turn.error`), `req:<request_id>`. Gateway: if the key is in `delivered` → skip and ack; else show it to the user, and **only after the channel accepted it** insert the key and answer `delivered {id: key}`. A crash exactly between showing and recording may produce one duplicate (accepted).
 - When the gateway cannot show a durable message it answers `error` with `re` = the message id:
   - `internal`: transient (channel rate limit, network, database). The connector retries.
   - `invalid_message`, `not_paired`, `too_large`: terminal. The connector drops the message (a `notify` is removed from the outbox and its `send_message` caller gets the error).
 - The connector keeps every durable message until `delivered` or a terminal error: `notify` in its SQLite outbox (survives restarts), the others in memory. It resends unacked ones after each `welcome`+`sync`, and while the link stays up it resends any message that got `internal` or no answer within 60 s, with backoff (5 s → 5 min). A `notify` resend always re-sends its blobs first.
 - A turn the gateway still renders but that is missing from `sync.running_turns` is over (the connector restarted or the turn ended while offline); the gateway closes its status as interrupted unless a durable `turn.ended`/`turn.error` for it follows.
-- `permission.respond` / `elicitation.respond` are fire-and-forget. If a request the gateway already answered is still in `sync.pending`, the gateway sends its answer again.
+- `permission.respond` / `elicitation.respond` / `session.lost.respond` are fire-and-forget. If a request the gateway already answered is still in `sync.pending`, the gateway sends its answer again.
 - `turn.ended.text` carries the full agent text of the turn, so a gateway that missed chunks can complete the answer.
 - The gateway does not buffer user input while the connector is offline; it tells the user the agent is offline.
 
@@ -77,6 +77,7 @@ Gateway → connector
 | `agent.select` | `{conversation_id, agent_id}` | `agent.select.result {agent_id}` |
 | `permission.respond` | `{request_id, outcome: ACP RequestPermissionOutcome}` | — |
 | `elicitation.respond` | `{request_id, action: accept\|decline\|cancel, content?}` | — |
+| `session.lost.respond` | `{request_id, action: send\|cancel}` (1.4.0) | — |
 | `pairing.changed` | `{paired, user_display?, conversation_id?, reason: paired\|unpaired\|replaced\|admin_unpair}` on every change | — |
 | `delivered` | `{id: durable key}` | — |
 
@@ -93,6 +94,8 @@ Connector → gateway
 | `permission.resolved` | `{request_id, by: user\|timeout\|cancelled, outcome?}` |
 | `elicitation.request` | `{request_id, conversation_ids, session, params: ACP CreateElicitationRequest (form)}` |
 | `elicitation.resolved` | `{request_id, by: user\|cancelled}` |
+| `session.lost` | `{request_id, conversation_ids, lost: SessionRef, title?, session: SessionRef, turn_id, prompt_preview, attachments}` (1.4.0, see "Lost sessions") |
+| `session.lost.resolved` | `{request_id, by: user\|cancelled, action?: send\|cancel}` (1.4.0) |
 | `notify` | `{notify_id, conversation_id?, session?, text?, files?: blob_id[], switched}` (text or files required; at most 10 files) |
 | `pairing.request` | → `pairing.code {code, url, expires_at}` |
 | `pairing.status` | → `pairing.status.result {paired, user_display?, conversation_id?}` |
@@ -109,6 +112,17 @@ Blobs, both directions: `blob_id` is a lowercase uuid (it becomes a file name on
 - Permission timeout: 30 min (config) → `reject_once` + `permission.resolved {by: timeout}`. Elicitations have no timeout (R20); `/stop` cancels them.
 - A session opened from history uses ACP `session/load`; the replayed history is suppressed until `load` returns, and the last agent text is kept as `last_assistant_text` (R4).
 - `notify` from an agent session (MCP `send_message`) rebinds the owner conversation to the caller session and sets `switched: true` (D8). A session running outside the connector is `foreign` until its SessionEnd hook or 15 min without transcript changes; prompts to it are queued.
+
+### Lost sessions (1.4.0)
+
+A bound session whose history is gone (Claude Code deleted the transcript in its cleanup) cannot be loaded: `session/load` fails with ACP `resourceNotFound`, and for Claude the transcript file is missing too. When that happens for a turn:
+
+- The connector starts a new session (same agent and cwd), rebinds every conversation bound to the lost one (`session.state`) and holds the turn's prompt there. The turn that could not start gets no `turn.ended`/`turn.error`: `session.lost.turn_id` names it, and the gateway closes its status.
+- It sends durable `session.lost` (key `req:<request_id>`) to the turn's conversations: `prompt_preview` (≤ 1000 chars) and `attachments` describe the held prompt.
+- `session.lost.respond {action: send}` runs the held prompt in the new session; `cancel` drops it. The first answer wins; every gateway gets `session.lost.resolved {by: user, action}`.
+- `/stop` or a new prompt to the new session while the question is open drops the held prompt: `session.lost.resolved {by: cancelled}`. So does an agent exit. The question has no timeout.
+- A gateway that does not know `session.lost` answers `invalid_message`; once every gateway rejected it the connector drops the held prompt and ends the turn with `turn.error` that says so. The conversations stay bound to the new session.
+- `session.attach` of a lost session fails with `unknown_session`; bindings stay as they were.
 
 ## Pairing
 

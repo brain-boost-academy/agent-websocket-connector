@@ -28,7 +28,7 @@ test("#close re-checks busy after awaiting the agent: a turn that started meanwh
   const turnEnded = new Promise<void>((r) => (ended = r));
   const events: SessionEvents = {
     boundTargets: () => [], turnStarted() {}, update() {}, turnEnded: () => ended(), turnError: (_t, m) => assert.fail(m),
-    interactionRequested() {}, interactionResolved() {}, stateChanged() {}, sessionLost() {},
+    interactionRequested() {}, interactionResolved() {}, stateChanged() {}, sessionLost() {}, sessionReplaced() {},
   };
   const cfg = { session_lifecycle: { mode: "after_turn", max_open_sessions: 3, idle_close_minutes: 30, busy_hold_minutes: 10 }, permission_timeout_s: 1800 } as Config;
   let now = 0;

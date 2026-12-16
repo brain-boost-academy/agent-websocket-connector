@@ -5,6 +5,7 @@
 // With $CLAUDE_CONFIG_DIR set it also writes a Claude-style jsonl transcript per session.
 // With FAKE_AGENT_CONFIG_MODES=1 modes come as a grouped "mode" select in configOptions (like opencode v2)
 // and are set with session/set_config_option; session/set_mode is then not supported.
+// A session with a file $FAKE_AGENT_STATE/gone-<id> cannot be loaded (resourceNotFound), like a deleted transcript.
 // With FAKE_AGENT_SYSTEM_PROMPT=1 it advertises sessionCapabilities.systemPrompt; new/load log the systemPrompt they got.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -71,7 +72,7 @@ new acp.AgentSideConnection((conn) => {
     async loadSession(p) {
       const s = db[p.sessionId];
       log("loadSession", { sessionId: p.sessionId, cwd: p.cwd, systemPrompt: p.systemPrompt });
-      if (!s) throw acp.RequestError.resourceNotFound(p.sessionId);
+      if (!s || existsSync(join(stateDir, `gone-${p.sessionId}`))) throw acp.RequestError.resourceNotFound(p.sessionId);
       for (const h of s.history) {
         await conn.sessionUpdate({ sessionId: p.sessionId, update: { sessionUpdate: h.role === "user" ? "user_message_chunk" : "agent_message_chunk", content: { type: "text", text: h.text } } });
       }

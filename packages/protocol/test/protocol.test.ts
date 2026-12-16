@@ -20,6 +20,7 @@ import {
 import { buildSchema } from "../scripts/schema.ts";
 
 const S = { agent_id: "claude", session_id: "a4da2a16-2e36-4fb8-9105-b8a8f3765e0a", cwd: "/home/u/work" };
+const S2 = { agent_id: "claude", session_id: "0193a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b", cwd: "/home/u/work" };
 const B1 = "0199f3a2-7b10-7c3e-9a1d-5e2f4b6c8d01";
 const PERM_PARAMS = {
   sessionId: S.session_id,
@@ -63,6 +64,7 @@ const samples: { [T in MessageType]: PayloadOf<T> } = {
     pending: [
       { kind: "permission", request_id: "r1", conversation_ids: ["123"], session: S, params: PERM_PARAMS },
       { kind: "elicitation", request_id: "r2", conversation_ids: ["123"], session: S, params: ELICIT_PARAMS },
+      { kind: "session_lost", request_id: "r3", conversation_ids: ["123"], lost: S, session: S2, turn_id: "t0", prompt_preview: "continue", attachments: 1 },
     ],
   },
   error: { code: "not_paired", message: "no owner" },
@@ -75,6 +77,7 @@ const samples: { [T in MessageType]: PayloadOf<T> } = {
   "agent.select": { conversation_id: "123", agent_id: "opencode" },
   "permission.respond": { request_id: "r1", outcome: { outcome: "selected", optionId: "allow-once" } },
   "elicitation.respond": { request_id: "r2", action: "accept", content: { question_0: "Red" } },
+  "session.lost.respond": { request_id: "r3", action: "send" },
   "pairing.changed": { paired: false, reason: "admin_unpair" },
   delivered: { id: "notify:n1" },
   "pairing.code": { code: "abc", url: "https://t.me/bot?start=abc", expires_at: "2026-10-19T10:10:00Z" },
@@ -89,6 +92,8 @@ const samples: { [T in MessageType]: PayloadOf<T> } = {
   "permission.resolved": { request_id: "r1", by: "timeout", outcome: { outcome: "selected", optionId: "reject" } },
   "elicitation.request": { request_id: "r2", conversation_ids: ["123"], session: S, params: ELICIT_PARAMS },
   "elicitation.resolved": { request_id: "r2", by: "user" },
+  "session.lost": { request_id: "r3", conversation_ids: ["123"], lost: S, title: "Fix the build", session: S2, turn_id: "t0", prompt_preview: "continue", attachments: 0 },
+  "session.lost.resolved": { request_id: "r3", by: "user", action: "cancel" },
   notify: { notify_id: "n1", conversation_id: "123", session: S, text: "*morning*", files: ["b2"], switched: true },
   "pairing.request": {},
   "pairing.status": {},
@@ -186,6 +191,7 @@ test("durable keys are stable per durable message", () => {
   assert.equal(durableKey("turn.ended", samples["turn.ended"]), "turn:t1");
   assert.equal(durableKey("permission.request", samples["permission.request"]), "req:r1");
   assert.equal(durableKey("elicitation.request", samples["elicitation.request"]), "req:r2");
+  assert.equal(durableKey("session.lost", samples["session.lost"]), "req:r3");
 });
 
 test("JSON Schema snapshot matches protocol.schema.json", () => {

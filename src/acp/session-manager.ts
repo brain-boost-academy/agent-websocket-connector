@@ -14,7 +14,9 @@ export type ModeInfo = { current: string; available: Array<{ id: string; name: s
 
 export type PendingInteraction =
   | { kind: "permission"; request_id: string; session: SessionRef; targets: Target[]; params: acp.RequestPermissionRequest; resolve: (r: acp.RequestPermissionResponse) => void; timer: NodeJS.Timeout }
-  | { kind: "elicitation"; request_id: string; session: SessionRef; targets: Target[]; params: acp.CreateElicitationRequest; resolve: (r: acp.CreateElicitationResponse) => void };
+  | { kind: "elicitation"; request_id: string; session: SessionRef; targets: Target[]; params: acp.CreateElicitationRequest; resolve: (r: acp.CreateElicitationResponse) => void }
+  /** The bound session `lost` is gone; `session` is the new one holding the prompt of `turn` (protocol 1.4.0). */
+  | { kind: "session_lost"; request_id: string; session: SessionRef; lost: SessionRef; title: string | null | undefined; targets: Target[]; turn: Turn; preview: string; attachments: number; action?: "send" | "cancel" };
 
 export type ResolvedBy = "user" | "timeout" | "cancelled";
 
@@ -31,7 +33,18 @@ export interface SessionEvents {
   stateChanged(ref: SessionRef): void;
   /** A session that never ran died with its agent process and cannot be loaded: unbind it. */
   sessionLost(ref: SessionRef): void;
+  /** The history of `lost` is gone: bind its conversations to the new session `ref`. */
+  sessionReplaced(lost: SessionRef, ref: SessionRef): void;
 }
+
+/** session/load: the session's history is gone (the agent answers resourceNotFound; for Claude the transcript is missing too). */
+export class SessionGone extends Error {
+  override name = "SessionGone";
+}
+
+/** ACP RequestError.resourceNotFound. */
+const RESOURCE_NOT_FOUND = -32002;
+const PREVIEW_CHARS = 1000;
 
 type SessionRec = {
   key: string;
@@ -64,6 +77,10 @@ type SessionRec = {
   instructionsKept: string | undefined;
   /** Channel instructions of the running turn, for agents that take them through a plugin (opencode). */
   turnInstructions: string | undefined;
+  /** Prompts of a lost session waiting for the user's answer to `session.lost` (request_id); the queue waits too. */
+  held: { request_id: string; items: QueuedPrompt[] } | undefined;
+  /** This session's history is gone; prompts addressed to it go to this session instead. */
+  replacedBy: SessionRef | undefined;
 };
 
 export const FOREIGN_IDLE_MS = 15 * 60_000;
@@ -147,6 +164,17 @@ export class SessionManager {
     return [...this.#recs.values()].map((r) => ({ session: r.ref, open: this.#isOpen(r), running: r.turn !== undefined, queue_length: r.queue.length, foreign: r.foreign !== undefined }));
   }
 
+  /** Where prompts for `ref` go: the replacement of a lost session (followed through repeated losses), else `ref`. */
+  current(ref: SessionRef): SessionRef {
+    let r = ref;
+    for (let i = 0; i < 16; i++) {
+      const next = this.#recs.get(key(r.agent_id, r.session_id))?.replacedBy;
+      if (!next) break;
+      r = next;
+    }
+    return r;
+  }
+
   // ---- commands ----
 
   async newSession(agent_id: string, cwd: string, instructions?: string): Promise<SessionRef> {
@@ -172,6 +200,9 @@ export class SessionManager {
   enqueue(ref: SessionRef, item: QueuedPrompt): number {
     if (!this.#pool.has(ref.agent_id)) throw new ProtocolError("agent_unavailable", `unknown agent ${ref.agent_id}`);
     const rec = this.#rec(ref);
+    // the user moved on instead of answering session.lost: the held prompt is dropped
+    const held = rec.held && this.#pending.get(rec.held.request_id);
+    if (held) this.#resolveCancelled(held);
     rec.queue.push(item);
     rec.lastUsedAt = this.#now();
     const startsNow = !rec.turn && !rec.draining && !rec.foreign && rec.queue.length === 1;
@@ -192,7 +223,12 @@ export class SessionManager {
     // R4: a session not open in the agent process is loaded (replay suppressed) for a fresh preview;
     // an open one is not reopened and the preview comes from what we observed.
     if (!this.#isOpen(rec) && !rec.turn) {
-      await this.#open(rec, instructions);
+      try {
+        await this.#open(rec, instructions);
+      } catch (err) {
+        if (err instanceof SessionGone) throw new ProtocolError("unknown_session", err.message);
+        throw err;
+      }
       this.#applyLifecycle(rec, { kind: "attached" });
     }
     const out: { title?: string | null; last_assistant_text?: string; warning?: "active_elsewhere" } = {};
@@ -227,7 +263,9 @@ export class SessionManager {
   async cancel(ref: SessionRef): Promise<boolean> {
     const rec = this.#recs.get(key(ref.agent_id, ref.session_id));
     if (!rec) return false;
-    const hadQueue = rec.queue.length > 0;
+    const held = rec.held && this.#pending.get(rec.held.request_id);
+    if (held) this.#resolveCancelled(held);
+    const hadQueue = rec.queue.length > 0 || held !== undefined;
     rec.queue = [];
     if (!rec.turn) {
       if (hadQueue) this.#events.stateChanged(rec.ref);
@@ -262,7 +300,24 @@ export class SessionManager {
     const p = this.#pending.get(request_id);
     if (!p) return false;
     this.#log.warn("no channel can show this request, cancelling it", { request_id, kind: p.kind });
+    if (p.kind === "session_lost" && !p.turn.failed) {
+      // a gateway without protocol 1.4.0: the user still learns why nothing happened
+      this.#resolveCancelled(p);
+      p.turn.failed = true;
+      this.#events.turnError(p.turn, `session ${p.lost.session_id} no longer exists (its history was deleted); a new session was started, send the message again`);
+      return true;
+    }
     this.#resolveCancelled(p);
+    return true;
+  }
+
+  /** session.lost answered: run the held prompt in the new session, or drop it. */
+  respondSessionLost(request_id: string, action: "send" | "cancel"): boolean {
+    const p = this.#pending.get(request_id);
+    if (!p || p.kind !== "session_lost") return false;
+    p.action = action;
+    this.#settle(p, "user");
+    this.#releaseHeld(p, action === "send");
     return true;
   }
 
@@ -439,6 +494,7 @@ export class SessionManager {
     if (!rec) {
       const now = this.#now();
       rec = {
+        held: undefined, replacedBy: undefined,
         key: k, ref: { ...ref }, open: false, openedGen: -1, opening: undefined, closing: undefined, suppress: false, last: new LastMessage(),
         lastAssistantText: undefined, title: undefined, modes: undefined, modeConfigId: undefined, desiredMode: undefined, lastUsedAt: now, lastActivityAt: now,
         transcriptSeen: undefined, turn: undefined, draining: false, queue: [], foreign: undefined, bgTasks: new Set(), neverRan: false,
@@ -456,7 +512,7 @@ export class SessionManager {
   }
 
   #busy(rec: SessionRec): boolean {
-    return rec.turn !== undefined || rec.queue.length > 0 || rec.opening !== undefined || rec.draining;
+    return rec.turn !== undefined || rec.queue.length > 0 || rec.opening !== undefined || rec.draining || rec.held !== undefined;
   }
 
   #view(rec: SessionRec): SessionView {
@@ -564,6 +620,7 @@ export class SessionManager {
         rec.modeConfigId = m.configId;
       }
     } catch (err) {
+      if (await this.#historyGone(rec.ref, err)) throw new SessionGone(`session ${rec.ref.session_id} no longer exists: its history was deleted`);
       throw new ProtocolError("unknown_session", `cannot load session ${rec.ref.session_id}: ${(err as Error).message}`);
     } finally {
       rec.suppress = false;
@@ -581,6 +638,65 @@ export class SessionManager {
         this.#events.stateChanged(rec.ref);
       }
     }
+  }
+
+  /**
+   * session/load failed because the session's history is gone. claude-agent-acp also answers resourceNotFound when the
+   * CLI quits during start-up, so for Claude the transcript must be missing as well.
+   */
+  async #historyGone(ref: SessionRef, err: unknown): Promise<boolean> {
+    if ((err as { code?: unknown } | undefined)?.code !== RESOURCE_NOT_FOUND) return false;
+    const path = this.#transcriptPath(ref);
+    return path === undefined || (await statTranscript(path)) === undefined;
+  }
+
+  /**
+   * The turn's session is gone: start a new session, bind the conversations to it and hold the prompts there until
+   * the user answers `session.lost` (send or cancel). The turn itself ends without turn.ended/turn.error.
+   */
+  async #replaceLost(rec: SessionRec, turn: Turn, items: QueuedPrompt[], instructions: string | undefined): Promise<void> {
+    const lost = rec.ref;
+    let ref: SessionRef;
+    try {
+      ref = await this.newSession(lost.agent_id, lost.cwd, instructions);
+    } catch (err) {
+      turn.failed = true;
+      const msg = `session ${lost.session_id} no longer exists (its history was deleted) and a new session cannot be started: ${(err as Error).message}`;
+      this.#log.warn("lost session not replaced", { ref: lost, err: (err as Error).message });
+      this.#events.turnError(turn, msg);
+      this.#events.sessionLost(lost); // the next prompt starts a new session
+      return;
+    }
+    this.#log.warn("session history is gone, started a new session", { lost, session: ref });
+    rec.replacedBy = ref;
+    // prompts that arrived while the load was failing go with the turn's
+    const held = [...items, ...rec.queue.splice(0)];
+    const next = this.#rec(ref);
+    const request_id = uuidv7();
+    next.held = { request_id, items: held };
+    this.#events.sessionReplaced(lost, ref);
+    const texts = held.map((i) => i.text).filter((t) => t.length > 0).join("\n\n");
+    const p: PendingInteraction = {
+      kind: "session_lost", request_id, session: ref, lost, title: rec.title, turn,
+      targets: unionTargets(turn.targets, held.map((i) => i.from)),
+      preview: texts.length > PREVIEW_CHARS ? `${texts.slice(0, PREVIEW_CHARS - 1)}…` : texts,
+      attachments: held.reduce((n, i) => n + i.uploads.length, 0),
+    };
+    this.#pending.set(request_id, p);
+    this.#events.interactionRequested(p);
+  }
+
+  /** The held prompts of a session.lost request go to the queue (`send`) or away. */
+  #releaseHeld(p: Extract<PendingInteraction, { kind: "session_lost" }>, send: boolean): void {
+    const rec = this.#recs.get(key(p.session.agent_id, p.session.session_id));
+    if (!rec?.held || rec.held.request_id !== p.request_id) return;
+    const { items } = rec.held;
+    rec.held = undefined;
+    rec.lastUsedAt = this.#now();
+    if (send) rec.queue.unshift(...items);
+    else this.#log.info("held prompt dropped", { ref: rec.ref, request_id: p.request_id, prompts: items.length });
+    this.#events.stateChanged(rec.ref);
+    void this.#drain(rec);
   }
 
   /**
@@ -658,7 +774,7 @@ export class SessionManager {
   }
 
   async #drain(rec: SessionRec): Promise<void> {
-    if (rec.turn || rec.draining || rec.foreign || rec.queue.length === 0) return;
+    if (rec.turn || rec.draining || rec.foreign || rec.held || rec.queue.length === 0) return;
     rec.draining = true;
     const items = rec.queue.splice(0);
     const merged = mergePrompts(items);
@@ -670,6 +786,7 @@ export class SessionManager {
     this.#events.turnStarted(turn);
     this.#events.stateChanged(rec.ref);
     let ended = false;
+    let gone = false;
     let live: Awaited<ReturnType<ReturnType<AgentPool["agent"]>["get"]>> | undefined;
     rec.turnInstructions = merged.instructions;
     try {
@@ -685,11 +802,13 @@ export class SessionManager {
       }
       ended = true;
     } catch (err) {
-      if (!turn.failed) {
+      if (err instanceof SessionGone && !turn.failed && !turn.cancelRequested) {
+        gone = true;
+      } else if (!turn.failed) {
         turn.failed = true;
         const crashed = live?.conn.signal.aborted === true;
         const msg =
-          err instanceof AgentUnavailable || err instanceof ProtocolError
+          err instanceof AgentUnavailable || err instanceof ProtocolError || err instanceof SessionGone
             ? err.message
             : crashed
               ? `agent ${rec.ref.agent_id} exited during the turn`
@@ -700,8 +819,16 @@ export class SessionManager {
     }
     rec.turn = undefined;
     rec.turnInstructions = undefined;
-    rec.draining = false;
     rec.lastUsedAt = rec.lastActivityAt = this.#now();
+    if (gone) {
+      // still draining: prompts that arrive meanwhile wait and are held together with the turn's
+      await this.#replaceLost(rec, turn, items, merged.instructions);
+      rec.draining = false;
+      this.#events.stateChanged(rec.ref);
+      if (rec.queue.length > 0) void this.#drain(rec);
+      return;
+    }
+    rec.draining = false;
     if (ended) {
       rec.transcriptSeen = await statTranscript(this.#transcriptPath(rec.ref));
       this.#events.turnEnded(turn, this.#now() - turn.startedAt);
@@ -725,18 +852,24 @@ export class SessionManager {
 
   #resolveCancelled(p: PendingInteraction): void {
     if (p.kind === "permission") this.#settle(p, "cancelled", { outcome: { outcome: "cancelled" } });
-    else this.#settle(p, "cancelled", { action: "cancel" } as acp.CreateElicitationResponse);
+    else if (p.kind === "elicitation") this.#settle(p, "cancelled", { action: "cancel" } as acp.CreateElicitationResponse);
+    else {
+      this.#settle(p, "cancelled");
+      this.#releaseHeld(p, false);
+    }
   }
 
-  #settle(p: PendingInteraction, by: ResolvedBy, res: acp.RequestPermissionResponse | acp.CreateElicitationResponse): void {
+  #settle(p: PendingInteraction, by: ResolvedBy, res?: acp.RequestPermissionResponse | acp.CreateElicitationResponse): void {
     if (!this.#pending.delete(p.request_id)) return;
     if (p.kind === "permission") {
       clearTimeout(p.timer);
       const r = res as acp.RequestPermissionResponse;
       p.resolve(r);
       this.#events.interactionResolved(p, by, r.outcome);
-    } else {
+    } else if (p.kind === "elicitation") {
       p.resolve(res as acp.CreateElicitationResponse);
+      this.#events.interactionResolved(p, by);
+    } else {
       this.#events.interactionResolved(p, by);
     }
   }
